@@ -1,0 +1,72 @@
+#!/bin/bash
+
+# Select a screen region and copy the recognized text to your clipboard
+# (like CleanShot X OCR).
+#
+# Ported from omarchy-cmd-ocr by emmgee (MIT licensed):
+#   https://github.com/emmgeede/omarchy-cmd-ocr
+#
+# Usage: niri-ocr [compact]
+#   (default)  Keep original formatting
+#   compact    Join lines into a single line, collapse whitespace
+#
+
+MODE="${1:-formatted}"
+OCR_LANG="${OCR_LANG:-eng}"
+
+# With no notification daemon, D-Bus blocks for 60s trying to activate one.
+notify() {
+  timeout 2 notify-send -t "$1" "OCR" -- "$2" 2>/dev/null || printf 'OCR: %s\n' "$2" >&2
+}
+
+if ! command -v tesseract &>/dev/null; then
+  notify 3000 "tesseract is not installed"
+  exit 1
+fi
+LANGS=$(tesseract --list-langs 2>/dev/null | tail -n +2)
+for l in ${OCR_LANG//+/ }; do
+  grep -qxF "$l" <<<"$LANGS" && continue
+  notify 5000 "No tesseract data for '$l'. Try: pacman -S tesseract-data-$l"
+  exit 1
+done
+
+WORKDIR=$(mktemp -d) || exit 1
+trap 'rm -rf "$WORKDIR"' EXIT
+SHOT="$WORKDIR/ocr.png"
+
+TYPES=$(wl-paste --list-types 2>/dev/null)
+for t in "text/plain;charset=utf-8" "text/plain" "image/png"; do
+  grep -qxF "$t" <<<"$TYPES" && PREV_TYPE="$t" && break
+done
+PREV_TYPE="${PREV_TYPE:-$(head -1 <<<"$TYPES")}"
+[ -n "$PREV_TYPE" ] && wl-paste --no-newline --type "$PREV_TYPE" >"$WORKDIR/clip.prev" 2>/dev/null
+
+niri msg action screenshot --path "$SHOT" -p false || exit 1
+
+SIZE=0
+for _ in $(seq 800); do
+  sleep 0.15
+  CURRENT=$(stat -c %s "$SHOT" 2>/dev/null) || continue
+  [ "$CURRENT" -gt 0 ] && [ "$CURRENT" = "$SIZE" ] && break
+  SIZE=$CURRENT
+done
+[ -s "$SHOT" ] || exit 0
+
+TEXT=$(tesseract -l "$OCR_LANG" "$SHOT" stdout 2>/dev/null)
+
+if [[ -z "$TEXT" || "$TEXT" =~ ^[[:space:]]*$ ]]; then
+  if [ -s "$WORKDIR/clip.prev" ]; then
+    wl-copy --type "$PREV_TYPE" <"$WORKDIR/clip.prev"
+  else
+    wl-copy --clear
+  fi
+  notify 2000 "No text recognized"
+  exit 0
+fi
+
+TEXT="${TEXT#"${TEXT%%[![:space:]]*}"}"
+TEXT="${TEXT%"${TEXT##*[![:space:]]}"}"
+[[ "$MODE" == "compact" ]] && TEXT=$(printf '%s' "$TEXT" | tr '\n' ' ' | sed 's/  */ /g')
+
+printf '%s' "$TEXT" | wl-copy
+notify 2000 "${TEXT:0:200}"
